@@ -1,0 +1,206 @@
+namespace hemoflow.app
+
+// Application state and transitions. Rendering lives in screens/;
+// this module owns Msg, State, and every key/message handler so the
+// state machine is testable without a terminal.
+
+@derive(Copy)
+pub enum Msg {
+    CtxBigger,
+    CtxSmaller,
+}
+
+pub struct State {
+    pub model: hemoflow.engine.gguf.ModelInfo = hemoflow.engine.gguf.ModelInfo {}
+    pub hw: hemoflow.engine.hardware.HardwareInfo = hemoflow.engine.hardware.HardwareInfo {}
+    pub catalog: Vec<hemoflow.engine.gguf.ModelInfo> = Vec.new<hemoflow.engine.gguf.ModelInfo>()
+    pub selected: u64 = 0
+    pub filter: str = ""
+    pub filtering: bool = false
+    pub ctx_index: u64 = 3
+    pub screen: u64 = 0
+    pub show_help: bool = false
+    pub searched: str = ""
+}
+
+pub fn screen_name(screen: u64) -> str {
+    match screen {
+        0 => "Overview",
+        1 => "Models",
+        2 => "Hardware",
+        3 => "Bench",
+        _ => "Compare",
+    }
+}
+
+/// Catalog indices visible under the current filter, in order.
+pub fn visible_indices(s: State) -> Vec<u64> {
+    hemoflow.engine.gguf.filtered_indices(s.catalog, s.filter)
+}
+
+/// Selected position clamped into the visible list (0 when empty).
+pub fn sel_clamped(s: State, visible_len: u64) -> u64 {
+    if visible_len == 0 {
+        0
+    } else if s.selected >= visible_len {
+        visible_len - 1
+    } else {
+        s.selected
+    }
+}
+
+fn sel_down(mut s: State) {
+    let vis = visible_indices(s)
+    if vis.len() > 0 && s.selected + 1 < vis.len() {
+        s.selected += 1
+    }
+}
+
+fn sel_up(mut s: State) {
+    if s.selected > 0 {
+        s.selected -= 1
+    }
+}
+
+/// Open the selected model: copy its probed metadata into the
+/// active slot and switch to the overview. Returns false when
+/// there is nothing visible to select.
+fn select_and_open(mut s: State) -> bool {
+    let vis = visible_indices(s)
+    if vis.is_empty() {
+        return false
+    }
+    let pos = sel_clamped(s, vis.len())
+    let idx = vis[pos]
+    s.model = hemoflow.engine.gguf.copy_model(s.catalog[idx])
+    s.screen = 0
+    true
+}
+
+fn append_filter_char(mut s: State, code: u32) {
+    if code < 32 || code > 126 {
+        return
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(code.to_u8())
+    match try b.to_str() {
+        .Ok(ch) => s.filter.push(ch),
+        .Err(_) => {}
+    }
+    s.selected = 0
+}
+
+fn pop_filter_char(mut s: State) {
+    let n = s.filter.len()
+    if n > 0 {
+        // Filter text only ever contains printable ASCII (enforced
+        // by append_filter_char), so n-1 is a char boundary.
+        s.filter = s.filter[0..n - 1].clone()
+    }
+    s.selected = 0
+}
+
+fn clear_filter(mut s: State) {
+    s.filter = ""
+    s.filtering = false
+    s.selected = 0
+}
+
+pub fn update(mut s: State, move msg: Msg) -> tui.Action {
+    match msg {
+        .CtxBigger => {
+            s.ctx_index = hemoflow.engine.memory.ctx_step_up(s.ctx_index)
+            .Redraw
+        }
+        .CtxSmaller => {
+            s.ctx_index = hemoflow.engine.memory.ctx_step_down(s.ctx_index)
+            .Redraw
+        }
+    }
+}
+
+pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
+        return .Quit
+    }
+    match ev {
+        terminal.Event.Key { code, .. } => {
+            if s.filtering {
+                if code == terminal.KEY_ESCAPE {
+                    clear_filter(mut s)
+                    return .Redraw
+                }
+                if code == terminal.KEY_ENTER {
+                    s.filtering = false
+                    return .Redraw
+                }
+                if code == terminal.KEY_BACKSPACE {
+                    pop_filter_char(mut s)
+                    return .Redraw
+                }
+                if code == terminal.KEY_DOWN {
+                    sel_down(mut s)
+                    return .Redraw
+                }
+                if code == terminal.KEY_UP {
+                    sel_up(mut s)
+                    return .Redraw
+                }
+                append_filter_char(mut s, code)
+                return .Redraw
+            }
+            if code == 'q' || code == 'Q' {
+                return .Quit
+            }
+            if code == terminal.KEY_ESCAPE {
+                if s.show_help {
+                    s.show_help = false
+                    return .Redraw
+                }
+                if s.screen == 1 && !s.filter.is_empty() {
+                    clear_filter(mut s)
+                    return .Redraw
+                }
+                return .None
+            }
+            if code == '?' {
+                s.show_help = !s.show_help
+                return .Redraw
+            }
+            if code == '/' && s.screen == 1 {
+                s.filtering = true
+                return .Redraw
+            }
+            if code >= '1' && code <= '5' {
+                s.screen = (code - '1').to_u64()
+                return .Redraw
+            }
+            if code == terminal.KEY_LEFT || code == '[' || code == '-' {
+                s.ctx_index = hemoflow.engine.memory.ctx_step_down(s.ctx_index)
+                return .Redraw
+            }
+            if code == terminal.KEY_RIGHT || code == ']' || code == '+' {
+                s.ctx_index = hemoflow.engine.memory.ctx_step_up(s.ctx_index)
+                return .Redraw
+            }
+            if s.screen == 1 {
+                if code == terminal.KEY_DOWN || code == 'j' {
+                    sel_down(mut s)
+                    return .Redraw
+                }
+                if code == terminal.KEY_UP || code == 'k' {
+                    sel_up(mut s)
+                    return .Redraw
+                }
+                if code == terminal.KEY_ENTER {
+                    if select_and_open(mut s) {
+                        return .Redraw
+                    }
+                    return .None
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}

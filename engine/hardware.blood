@@ -1,0 +1,76 @@
+namespace hemoflow.engine.hardware
+
+// Host hardware detection. Linux /proc today; this file is the
+// platform seam — other OSes get their own probes behind the same
+// HardwareInfo shape.
+
+/// Host hardware as detected from /proc. Zero/empty means
+/// "unavailable on this host", never an invented value.
+pub struct HardwareInfo {
+    pub cpu_name: str = ""
+    pub logical_threads: u64 = 0
+    pub physical_cores: u64 = 0
+    pub total_ram: u64 = 0
+    pub avail_ram: u64 = 0
+    pub note: str = ""
+}
+
+/// Detect host CPU + RAM from /proc. Missing data stays
+/// zero/empty with a note; this function never fails.
+pub fn probe_hardware() -> HardwareInfo needs { std.sys.Fs } {
+    let hw = HardwareInfo {}
+    let cpu_opt: Option<str> = try std.sys.Fs.read_text("/proc/cpuinfo")
+    let .Some(cpu) = cpu_opt else {
+        hw.note = "/proc/cpuinfo unreadable"
+        return hw
+    }
+    for line in cpu.lines() {
+        if line.starts_with("model name") {
+            hw.cpu_name = after_colon(line).trim().clone()
+        } else if line.starts_with("processor") {
+            hw.logical_threads += 1
+        } else if line.starts_with("cpu cores") {
+            let parsed: Option<u64> = try std.num.parse_u64(after_colon(line).trim())
+            match parsed {
+                .Some(cores) => hw.physical_cores = cores,
+                .None => {}
+            }
+        }
+    }
+    let mem_opt: Option<str> = try std.sys.Fs.read_text("/proc/meminfo")
+    let .Some(mem) = mem_opt else {
+        hw.note = "/proc/meminfo unreadable"
+        return hw
+    }
+    for line in mem.lines() {
+        if line.starts_with("MemTotal:") {
+            hw.total_ram = parse_kb(after_colon(line))
+        } else if line.starts_with("MemAvailable:") {
+            hw.avail_ram = parse_kb(after_colon(line))
+        }
+    }
+    hw
+}
+
+fn after_colon(line: str) -> str {
+    let found: Option<u64> = try line.find(":")
+    match found {
+        .Some(i) => line[i + 1..],
+        .None => "",
+    }
+}
+
+fn parse_kb(text: str) -> u64 {
+    // Text looks like "   16384000 kB"; take the numeric token.
+    for part in text.trim().split(" ") {
+        let parsed: Option<u64> = try std.num.parse_u64(part)
+        match parsed {
+            .Some(kb) => {
+                let .Some(bytes) = hemoflow.engine.memory.checked_mul(kb, 1024) else { return 0 }
+                return bytes
+            }
+            .None => {}
+        }
+    }
+    0
+}

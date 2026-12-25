@@ -1,0 +1,64 @@
+namespace hemoflow.tui
+
+// Reusable leaves shared by screens. Values coming from files or
+// /proc are external text and always go through text_untrusted.
+
+/// One "label  value" row; label column is a fixed 19 cells so
+/// values align across panels.
+pub fn kv<Msg>(mut v: tui.View<Msg>, label: str, value: str) {
+    v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+        v.text(label, .{ width: .fixed(19), dim: true, foreground: quiet() })
+        v.text_untrusted(value, .{ foreground: ink() })
+    }
+}
+
+pub fn opt_str(v: Option<u64>) -> str {
+    match v {
+        .Some(n) => "${n}",
+        .None => "unknown",
+    }
+}
+
+pub fn or_unknown(s: str) -> str {
+    if s.is_empty() {
+        "unknown"
+    } else {
+        s.clone()
+    }
+}
+
+/// The MODEL panel body: probed GGUF metadata for one model.
+/// Used by both the overview and the explorer detail pane.
+pub fn model_detail<Msg>(info: hemoflow.engine.gguf.ModelInfo, mut v: tui.View<Msg>) {
+    kv(mut v, "Name", info.name)
+    kv(mut v, "Architecture", or_unknown(info.arch))
+    let ft = match info.file_type {
+        .Some(n) => "${n} (raw GGUF)"
+        .None => "unknown",
+    }
+    kv(mut v, "File type", ft)
+    kv(mut v, "Layers", opt_str(info.layer_count))
+    kv(mut v, "Tensors", hemoflow.engine.memory.fmt_count(info.tensor_count))
+    kv(mut v, "Native context", opt_str(info.context_length))
+    kv(mut v, "Weights (file)", hemoflow.engine.memory.fmt_gb(info.file_size))
+    if !info.note.is_empty() {
+        v.text_untrusted(info.note, .{ foreground: warn_amber() })
+    }
+}
+
+/// Track line for the context slider: 37 cells, ● at the active
+/// step, heavy rule before it and light rule after.
+pub fn ctx_track(index: u64) -> str {
+    let line = ""
+    let pos = index * 6
+    for i in 0..37u64 {
+        if i == pos {
+            line.push("●")
+        } else if i < pos {
+            line.push("━")
+        } else {
+            line.push("─")
+        }
+    }
+    line
+}

@@ -1,371 +1,12 @@
 namespace hemoflow
 
-// Hemoflow v0.1 — interactive TUI foundation with live probes.
-// The model/hardware panels show values measured right now from a
-// local GGUF header and /proc; memory figures are labelled ESTIMATE
-// and token speeds stay UNCALIBRATED until the prediction milestone.
+// Hemoflow entry point: pick the models directory, probe the
+// catalog (headers only), build the initial state, and run the
+// TUI event loop. All state transitions live in app/state,
+// rendering in screens/, and computation in engine/.
 
-@derive(Copy)
-pub enum Msg {
-    CtxBigger,
-    CtxSmaller,
-}
-
-pub struct State {
-    pub model: hemoflow.engine.ModelInfo,
-    pub hw: hemoflow.engine.HardwareInfo,
-    pub ctx_index: u64 = 3,
-    pub screen: u64 = 0,
-    pub show_help: bool = false,
-    pub searched: str = "",
-}
-
-// --- Palette: near-black friendly, deep crimson accent, off-white
-// ink. Green is reserved for "fits" success, amber for warnings,
-// red for errors/overflow (see status line in the prediction panel).
-
-fn crimson() -> tui.Color {
-    tui.Color.rgb(178, 34, 52)
-}
-
-fn ink() -> tui.Color {
-    tui.Color.rgb(233, 230, 222)
-}
-
-fn quiet() -> tui.Color {
-    tui.Color.rgb(150, 150, 155)
-}
-
-fn ok_green() -> tui.Color {
-    tui.Color.rgb(76, 201, 113)
-}
-
-fn warn_amber() -> tui.Color {
-    tui.Color.rgb(232, 172, 64)
-}
-
-fn bad_red() -> tui.Color {
-    tui.Color.rgb(228, 77, 71)
-}
-
-fn shell_theme(base: tui.Theme) -> tui.Theme {
-    let th = base.clone()
-    th.accent.foreground = crimson()
-    th.border_focus = crimson()
-    th.text.foreground = ink()
-    th.title.foreground = ink()
-    th.ok.foreground = ok_green()
-    th.warn.foreground = warn_amber()
-    th.danger.foreground = bad_red()
-    th
-}
-
-fn screen_name(screen: u64) -> str {
-    match screen {
-        0 => "Overview",
-        1 => "Models",
-        2 => "Hardware",
-        3 => "Bench",
-        _ => "Compare",
-    }
-}
-
-fn opt_str(v: Option<u64>) -> str {
-    match v {
-        .Some(n) => "${n}",
-        .None => "unknown",
-    }
-}
-
-fn or_unknown(s: str) -> str {
-    if s.is_empty() {
-        "unknown"
-    } else {
-        s.clone()
-    }
-}
-
-// --- Drawing ---
-
-fn draw(s: State, mut v: tui.View<Msg>) {
-    let th = shell_theme(v.theme())
-    v.with_theme(th) { mut v => draw_root(s, mut v) }
-}
-
-fn draw_root(s: State, mut v: tui.View<Msg>) {
-    v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(1), gap: 1 }) { mut v =>
-        v.row(tui.Box { width: .Fill, gap: 2 }) { mut v =>
-            v.text("HEMOFLOW", .{ bold: true, foreground: crimson() })
-            v.text("v0.1.0", .{ dim: true, foreground: quiet() })
-            v.spacer(.Fill, .fixed(1))
-            if s.model.file_size > 0 {
-                v.text("● LIVE PROBE", .{ foreground: ok_green() })
-            } else {
-                v.text("● NO MODEL", .{ foreground: warn_amber() })
-            }
-        }
-        let tabs = Vec.new<tui.kit.TabItem>()
-        tabs.push(tui.kit.TabItem { label: "01 Overview" })
-        tabs.push(tui.kit.TabItem { label: "02 Models" })
-        tabs.push(tui.kit.TabItem { label: "03 Hardware" })
-        tabs.push(tui.kit.TabItem { label: "04 Bench" })
-        tabs.push(tui.kit.TabItem { label: "05 Compare" })
-        tui.kit.tabs(mut v, "tabs", tabs, s.screen)
-        v.divider(.{ foreground: crimson() })
-        match s.screen {
-            0 => draw_overview(s, mut v),
-            _ => draw_stub(s, mut v),
-        }
-        v.spacer(.Fill, .Fill)
-        let hints = Vec.new<tui.kit.KeyHint>()
-        hints.push(tui.kit.KeyHint { key: "[1-5]", label: "Views" })
-        hints.push(tui.kit.KeyHint { key: "[←→]", label: "Context" })
-        hints.push(tui.kit.KeyHint { key: "[?]", label: "Help" })
-        hints.push(tui.kit.KeyHint { key: "[Q]", label: "Quit" })
-        tui.kit.key_hints(mut v, "hints", hints)
-        if s.show_help {
-            draw_help(mut v)
-        }
-    }
-}
-
-fn draw_overview(s: State, mut v: tui.View<Msg>) {
-    v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
-        tui.kit.panel(mut v, "model", "MODEL", tui.Box { width: .Fill, border: .Rounded, border_color: crimson(), padding: .x(1) }) { mut v =>
-            kv(mut v, "Name", s.model.name)
-            kv(mut v, "Architecture", or_unknown(s.model.arch))
-            let ft = match s.model.file_type {
-                .Some(n) => "${n} (raw GGUF)"
-                .None => "unknown",
-            }
-            kv(mut v, "File type", ft)
-            kv(mut v, "Layers", opt_str(s.model.layer_count))
-            kv(mut v, "Tensors", hemoflow.engine.fmt_count(s.model.tensor_count))
-            kv(mut v, "Native context", opt_str(s.model.context_length))
-            kv(mut v, "Weights (file)", hemoflow.engine.fmt_gb(s.model.file_size))
-            if !s.model.note.is_empty() {
-                v.text_untrusted(s.model.note, .{ foreground: warn_amber() })
-            }
-        }
-        tui.kit.panel(mut v, "hardware", "HARDWARE", tui.Box { width: .Fill, border: .Rounded, border_color: crimson(), padding: .x(1) }) { mut v =>
-            kv(mut v, "CPU", or_unknown(s.hw.cpu_name))
-            let threads = if s.hw.logical_threads > 0 {
-                "${s.hw.logical_threads} logical"
-            } else {
-                "unknown"
-            }
-            kv(mut v, "Threads", threads)
-            kv(mut v, "Cores", opt_str(core_opt(s.hw.physical_cores)))
-            kv(mut v, "RAM total", hemoflow.engine.fmt_gb(s.hw.total_ram))
-            kv(mut v, "RAM available", hemoflow.engine.fmt_gb(s.hw.avail_ram))
-            v.text("source: /proc (measured)", .{ dim: true, foreground: quiet() })
-        }
-    }
-    draw_prediction(s, mut v)
-    draw_context(s, mut v)
-}
-
-fn core_opt(cores: u64) -> Option<u64> {
-    if cores == 0 {
-        .None
-    } else {
-        .Some(cores)
-    }
-}
-
-fn kv(mut v: tui.View<Msg>, label: str, value: str) {
-    v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
-        v.text(label, .{ width: .fixed(19), dim: true, foreground: quiet() })
-        v.text_untrusted(value, .{ foreground: ink() })
-    }
-}
-
-fn draw_prediction(s: State, mut v: tui.View<Msg>) {
-    let ctx = hemoflow.engine.ctx_at(s.ctx_index)
-    let est = hemoflow.engine.estimate(s.model, ctx, s.hw.avail_ram)
-    tui.kit.panel(mut v, "prediction", "INFERENCE PREDICTION · ESTIMATE · UNCALIBRATED", tui.Box { width: .Fill, border: .Rounded, border_color: crimson(), padding: .x(1) }) { mut v =>
-        kv(mut v, "Generation speed", "— UNCALIBRATED (prediction engine lands in v0.5)")
-        kv(mut v, "Prompt processing", "— UNCALIBRATED (prediction engine lands in v0.5)")
-        kv(mut v, "Weights", hemoflow.engine.fmt_gb(est.weights))
-        let kv_text = match est.kv_cache {
-            .Some(kb) => hemoflow.engine.fmt_gb(kb),
-            .None => "UNKNOWN (missing KV metadata)",
-        }
-        kv(mut v, "KV cache @${ctx}", kv_text)
-        kv(mut v, "Overhead (assumed)", hemoflow.engine.fmt_gb(est.overhead))
-        let total_text = match est.total {
-            .Some(t) => hemoflow.engine.fmt_gb(t),
-            .None => "UNKNOWN",
-        }
-        kv(mut v, "Estimated total", total_text)
-        // RAM pressure bar against *available* memory.
-        let (permille, pct): (u16, u64) = match est.total {
-            .Some(t) => {
-                if s.hw.avail_ram == 0 {
-                    (0u16, 0u64)
-                } else {
-                    let scaled = hemoflow.engine.checked_mul(t, 1000)
-                    let scaled100 = hemoflow.engine.checked_mul(t, 100)
-                    let p = match scaled {
-                        .Some(x) => x / s.hw.avail_ram,
-                        .None => 1000,
-                    }
-                    let pc = match scaled100 {
-                        .Some(x) => x / s.hw.avail_ram,
-                        .None => 100000,
-                    }
-                    let clamped = if p > 1000 { 1000 } else { p }
-                    (clamped.to_u16(), pc)
-                }
-            }
-            .None => (0u16, 0u64),
-        }
-        v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
-            v.text("RAM", .{ width: .fixed(19), dim: true, foreground: quiet() })
-            let bar_color = match est.total {
-                .Some(_) => {
-                    if est.fits {
-                        ok_green()
-                    } else {
-                        bad_red()
-                    }
-                }
-                .None => quiet(),
-            }
-            v.progress(.{ permille, foreground: bar_color, width: .Fill })
-            v.text("${pct}% of available", .{ foreground: ink() })
-        }
-        match est.total {
-            .Some(_) => {
-                if est.fits {
-                    v.text("● Model fits in available memory (estimate)", .{ foreground: ok_green() })
-                } else {
-                    v.text("● Exceeds available memory at this context (estimate)", .{ foreground: bad_red() })
-                }
-            }
-            .None => {
-                v.text("● Compatibility unknown — KV metadata missing", .{ foreground: warn_amber() })
-            }
-        }
-    }
-}
-
-fn ctx_track(index: u64) -> str {
-    let line = ""
-    let pos = index * 6
-    for i in 0..37u64 {
-        if i == pos {
-            line.push("●")
-        } else if i < pos {
-            line.push("━")
-        } else {
-            line.push("─")
-        }
-    }
-    line
-}
-
-fn draw_context(s: State, mut v: tui.View<Msg>) {
-    let ctx = hemoflow.engine.ctx_at(s.ctx_index)
-    tui.kit.panel(mut v, "context", "CONTEXT LENGTH", tui.Box { width: .Fill, border: .Rounded, border_color: crimson(), padding: .x(1) }) { mut v =>
-        v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
-            v.text("512", .{ dim: true, foreground: quiet() })
-            v.text(ctx_track(s.ctx_index), .{ foreground: crimson() })
-            v.text("32K", .{ dim: true, foreground: quiet() })
-            v.spacer(.Fill, .fixed(1))
-            v.text("${ctx} tokens", .{ bold: true, foreground: ink() })
-        }
-        v.row(tui.Box { width: .Fill, gap: 2 }) { mut v =>
-            v.button("ctx-", "[-] smaller", .CtxSmaller)
-            v.button("ctx+", "[+] larger", .CtxBigger)
-            v.text("←/→ or [ ] adjust — estimate updates live", .{ dim: true, foreground: quiet() })
-        }
-    }
-}
-
-fn draw_stub(s: State, mut v: tui.View<Msg>) {
-    let name = screen_name(s.screen)
-    let when = match s.screen {
-        1 => "v0.2 (model explorer)",
-        2 => "v0.4 (hardware profiling)",
-        3 => "v0.6 (llama-bench)",
-        _ => "v0.2+ (comparison)",
-    }
-    tui.kit.panel(mut v, "stub", name, tui.Box { width: .Fill, border: .Rounded, border_color: crimson(), padding: .all(1) }) { mut v =>
-        v.text("${name} arrives in ${when}.", .{ foreground: ink() })
-        v.text("Press 1 to return to the Overview.", .{ dim: true, foreground: quiet() })
-    }
-}
-
-fn draw_help(mut v: tui.View<Msg>) {
-    tui.kit.modal(mut v, "help", "KEYBOARD", tui.Overlay { width: .fixed(62) }) { mut v =>
-        v.text("q or Q          quit (terminal is restored)", .{ foreground: ink() })
-        v.text("Ctrl-C          quit", .{ foreground: ink() })
-        v.text("1-5             switch view", .{ foreground: ink() })
-        v.text("← →  [ ]  - +   context length (updates estimate)", .{ foreground: ink() })
-        v.text("Tab, Enter      drive the [-] [+] buttons", .{ foreground: ink() })
-        v.text("? / Esc         toggle this help", .{ foreground: ink() })
-        v.text_untrusted(
-            "Tags: MEASURED = read from file or /proc · ESTIMATE = formula · UNCALIBRATED = not yet predicted",
-            .{ dim: true, foreground: quiet() },
-        )
-    }
-}
-
-// --- State transitions ---
-
-fn update(mut s: State, move msg: Msg) -> tui.Action {
-    match msg {
-        .CtxBigger => {
-            s.ctx_index = hemoflow.engine.ctx_step_up(s.ctx_index)
-            .Redraw
-        }
-        .CtxSmaller => {
-            s.ctx_index = hemoflow.engine.ctx_step_down(s.ctx_index)
-            .Redraw
-        }
-    }
-}
-
-fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
-    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
-        return .Quit
-    }
-    match ev {
-        terminal.Event.Key { code, .. } => {
-            if code == 'q' || code == 'Q' {
-                return .Quit
-            }
-            if code == terminal.KEY_ESCAPE {
-                if s.show_help {
-                    s.show_help = false
-                    return .Redraw
-                }
-                return .None
-            }
-            if code == '?' {
-                s.show_help = !s.show_help
-                return .Redraw
-            }
-            if code >= '1' && code <= '5' {
-                s.screen = (code - '1').to_u64()
-                return .Redraw
-            }
-            if code == terminal.KEY_LEFT || code == '[' || code == '-' {
-                s.ctx_index = hemoflow.engine.ctx_step_down(s.ctx_index)
-                return .Redraw
-            }
-            if code == terminal.KEY_RIGHT || code == ']' || code == '+' {
-                s.ctx_index = hemoflow.engine.ctx_step_up(s.ctx_index)
-                return .Redraw
-            }
-            .None
-        }
-        _ => .None,
-    }
-}
-
-// --- Entry point ---
+/// How many GGUF headers to probe at startup for the explorer.
+pub const MAX_CATALOG: u64 = 64
 
 fn pick_dir(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs } {
     let dir = ""
@@ -399,7 +40,7 @@ fn pick_dir(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs } {
     }
     cands.push(".")
     for c in cands {
-        if !hemoflow.engine.list_models(c).is_empty() {
+        if !hemoflow.engine.gguf.list_models(c).is_empty() {
             return c.clone()
         }
     }
@@ -409,90 +50,49 @@ fn pick_dir(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs } {
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
         let dir = pick_dir(std.os.args())
-        let files = hemoflow.engine.list_models(dir)
-        let model = if files.len() > 0 {
-            hemoflow.engine.probe_model(files[0])
-        } else {
-            hemoflow.engine.ModelInfo { note: "no .gguf found in ${dir}" }
+        let paths = hemoflow.engine.gguf.list_models(dir)
+        let catalog = Vec.new<hemoflow.engine.gguf.ModelInfo>()
+        let i: u64 = 0
+        while i < paths.len() && i < MAX_CATALOG {
+            catalog.push(hemoflow.engine.gguf.probe_model(paths[i]))
+            i += 1
         }
-        let hw = hemoflow.engine.probe_hardware()
-        let state = State { model, hw, ctx_index: 3, screen: 0, show_help: false, searched: dir }
+        let model = if catalog.len() > 0 {
+            match catalog.get_view(0) {
+                .Some(first) => hemoflow.engine.gguf.copy_model(first),
+                .None => hemoflow.engine.gguf.ModelInfo { note: "catalog unreadable" },
+            }
+        } else {
+            hemoflow.engine.gguf.ModelInfo { note: "no .gguf found in ${dir}" }
+        }
+        let hw = hemoflow.engine.hardware.probe_hardware()
+        let state = hemoflow.app.State {
+            model,
+            hw,
+            catalog,
+            selected: 0,
+            filter: "",
+            filtering: false,
+            ctx_index: 3,
+            screen: 0,
+            show_help: false,
+            searched: dir,
+        }
         let config = tui.RunConfig { title: "hemoflow" }
-        let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let rt = tui.Runtime.new<hemoflow.app.Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
         let wake = terminal.WakeChannel.open()
         defer terminal.WakeChannel.close(move wake)
-        let inbox = std.sync.Channel.new<Msg>(16)
+        let inbox = std.sync.Channel.new<hemoflow.app.Msg>(16)
         defer std.sync.Channel.release(inbox)
 
         let status = tui.run(
             mut rt, mut state, config, wake, inbox,
-            { mut s, mut v => draw(s, mut v) },
-            { mut s, move msg => update(mut s, msg) },
-            { mut s, ev, _ => on_key(mut s, ev) },
+            { mut s, mut v => hemoflow.screens.draw(s, mut v) },
+            { mut s, move msg => hemoflow.app.update(mut s, msg) },
+            { mut s, ev, _ => hemoflow.app.on_key(mut s, ev) },
         )
         if status == 0 { 0 } else { 1 }
     }
-}
-
-// --- Tests ---
-
-priv fn demo_state() -> State {
-    State {
-        model: hemoflow.engine.ModelInfo {
-            name: "test-model",
-            arch: "testarch",
-            file_size: 698_000_000,
-            layer_count: .Some(16),
-            embedding_dim: .Some(2048),
-            head_count: .Some(16),
-            kv_head_count: .Some(8),
-            context_length: .Some(32768),
-        },
-        hw: hemoflow.engine.HardwareInfo {
-            cpu_name: "Test CPU",
-            logical_threads: 8,
-            physical_cores: 4,
-            total_ram: 16_000_000_000,
-            avail_ram: 8_000_000_000,
-        },
-        ctx_index: 3,
-        screen: 0,
-        show_help: false,
-        searched: "models",
-    }
-}
-
-test "overview renders header model and uncalibrated prediction" {
-    let state = demo_state()
-    let app = tui.TestApp.new<Msg>(110, 44)
-    app.draw { mut v => draw(state, mut v) }
-    assert app.contains("HEMOFLOW")
-    assert app.contains("test-model")
-    assert app.contains("UNCALIBRATED")
-    assert app.contains("4096 tokens")
-}
-
-test "right arrow grows context and left arrow shrinks it" {
-    let state = demo_state()
-    let right = terminal.Event.Key { code: terminal.KEY_RIGHT, mods: 0, kind: terminal.KEY_PRESS }
-    assert on_key(mut state, right) == .Redraw
-    assert state.ctx_index == 4
-    let left = terminal.Event.Key { code: terminal.KEY_LEFT, mods: 0, kind: terminal.KEY_PRESS }
-    assert on_key(mut state, left) == .Redraw
-    assert state.ctx_index == 3
-}
-
-test "digits switch screens and question mark toggles help" {
-    let state = demo_state()
-    let four = terminal.Event.Key { code: '4', mods: 0, kind: terminal.KEY_PRESS }
-    assert on_key(mut state, four) == .Redraw
-    assert state.screen == 3
-    let qmark = terminal.Event.Key { code: '?', mods: 0, kind: terminal.KEY_PRESS }
-    assert on_key(mut state, qmark) == .Redraw
-    assert state.show_help
-    let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS }
-    assert on_key(mut state, esc) == .Redraw
-    assert !state.show_help
 }
 
 test "pick_dir honours --models flag at args zero" {
@@ -505,10 +105,4 @@ test "pick_dir honours --models flag at args zero" {
         args2.push("positional")
         assert pick_dir(args2) == "positional"
     }
-}
-
-test "q quits" {
-    let state = demo_state()
-    let q = terminal.Event.Key { code: 'q', mods: 0, kind: terminal.KEY_PRESS }
-    assert on_key(mut state, q) == .Quit
 }

@@ -1,0 +1,297 @@
+namespace hemoflow.engine.gguf
+
+// GGUF header probing and catalog filtering. Probing reads only as
+// much of the front of a file as the header needs (64 KiB doubling
+// to a 32 MiB cap) and stops as soon as the header validates —
+// model weights are never loaded.
+// Filtering helpers here are pure functions over probed metadata.
+
+/// Metadata probed from one GGUF file's header (never its weights).
+/// Empty strings / `.None` mean "not present in this file", not zero.
+pub struct ModelInfo {
+    pub path: str = ""
+    pub file_size: u64 = 0
+    pub name: str = ""
+    pub arch: str = ""
+    pub version: u32 = 0
+    pub tensor_count: u64 = 0
+    pub file_type: Option<u64> = .None
+    pub layer_count: Option<u64> = .None
+    pub embedding_dim: Option<u64> = .None
+    pub head_count: Option<u64> = .None
+    pub kv_head_count: Option<u64> = .None
+    pub context_length: Option<u64> = .None
+    pub note: str = ""
+}
+
+/// Deep copy (every `str` field re-owned) for moving a catalog entry
+/// into the "active model" slot.
+pub fn copy_model(info: ModelInfo) -> ModelInfo {
+    ModelInfo {
+        path: info.path.clone(),
+        file_size: info.file_size,
+        name: info.name.clone(),
+        arch: info.arch.clone(),
+        version: info.version,
+        tensor_count: info.tensor_count,
+        file_type: info.file_type,
+        layer_count: info.layer_count,
+        embedding_dim: info.embedding_dim,
+        head_count: info.head_count,
+        kv_head_count: info.kv_head_count,
+        context_length: info.context_length,
+        note: info.note.clone(),
+    }
+}
+
+/// Sorted full paths of `*.gguf` files directly inside `dir`.
+/// Empty when the directory is missing or unreadable.
+pub fn list_models(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(es) => es,
+        .Err(_) => return Vec.new<str>(),
+    }
+    let paths = Vec.new<str>()
+    for e in entries {
+        if e.kind == .File && e.name.ends_with(".gguf") {
+            paths.push(std.path.join(dir, e.name))
+        }
+    }
+    paths.sort()
+    paths
+}
+
+/// Probe a GGUF file's header without loading its weights.
+/// Never fails; problems land in `ModelInfo.note`.
+pub fn probe_model(path: str) -> ModelInfo needs { std.sys.Fs, std.os.Libc } {
+    let info = ModelInfo { path: path.clone() }
+    let fd = match try std.sys.Fs.open(path, .Read) {
+        .Ok(f) => f,
+        .Err(_) => {
+            info.note = "cannot open file"
+            return info
+        }
+    }
+    defer { let _: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd) }
+    let st = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(s) => s,
+        .Err(_) => {
+            info.note = "cannot stat file"
+            return info
+        }
+    }
+    info.file_size = st.len
+    if st.len == 0 {
+        info.note = "empty file"
+        return info
+    }
+    // Read only as much of the front of the file as the header
+    // needs: start at 64 KiB, double up to a 32 MiB cap, and stop as
+    // soon as `gguf.inspect` stops asking for more bytes.
+    let target = std.num.min<u64>(st.len, 32 * 1024 * 1024)
+    let buf = std.bytes.Bytes.with_capacity(64 * 1024)
+    let gi = gguf.inspect(buf.view_of(), st.len)
+    let want = 64 * 1024
+    while true {
+        let goal = std.num.min<u64>(want, target)
+        let eof = false
+        while buf.len() < goal {
+            let chunk = std.num.min<u64>(goal - buf.len(), 1024 * 1024)
+            let n = match try buf.read_from_fd_upto(fd, chunk) {
+                .Ok(n) => n,
+                .Err(_) => {
+                    info.note = "read failed"
+                    0
+                }
+            }
+            if n == 0 {
+                eof = true
+                break
+            }
+        }
+        gi = gguf.inspect(buf.view_of(), st.len)
+        if gi.status != gguf.Status.NeedMoreBytes {
+            break
+        }
+        if eof || buf.len() >= target {
+            break
+        }
+        want = if want > 16 * 1024 * 1024 { target } else { want * 2 }
+    }
+    if buf.is_empty() {
+        if info.note.is_empty() {
+            info.note = "nothing readable"
+        }
+        return info
+    }
+    info.version = gi.version
+    info.tensor_count = gi.tensor_count
+    match gi.file_type {
+        .Some(ft) => info.file_type = .Some(ft.to_u64()),
+        .None => {}
+    }
+    match gi.arch {
+        .Some(span) => match span.to_str(buf.view_of()) {
+            .Some(a) => info.arch = a,
+            .None => {}
+        },
+        .None => {}
+    }
+    match gi.name {
+        .Some(span) => match span.to_str(buf.view_of()) {
+            .Some(n) => info.name = n,
+            .None => {}
+        },
+        .None => {}
+    }
+    if info.name.is_empty() {
+        info.name = file_stem(path)
+    }
+    match gi.status {
+        gguf.Status.Ok => {}
+        gguf.Status.NeedMoreBytes => {
+            if info.note.is_empty() {
+                info.note = "header exceeds probe cap"
+            }
+        }
+        _ => {
+            if info.note.is_empty() {
+                info.note = "invalid GGUF header"
+            }
+        }
+    }
+    // Arch-scoped KV keys, e.g. "qwen2.block_count".
+    if !info.arch.is_empty() {
+        let view = buf.view_of()
+        info.layer_count = get_any_u64(view, "${info.arch}.block_count")
+        info.embedding_dim = get_any_u64(view, "${info.arch}.embedding_length")
+        info.head_count = get_any_u64(view, "${info.arch}.attention.head_count")
+        info.kv_head_count = get_any_u64(view, "${info.arch}.attention.head_count_kv")
+        info.context_length = get_any_u64(view, "${info.arch}.context_length")
+        // Hybrid architectures (e.g. lfm2) store per-layer KV head
+        // counts as an array; a single scalar estimate would be
+        // wrong, so keep KV UNKNOWN and say why.
+        match info.kv_head_count {
+            .Some(_) => {}
+            .None => {
+                if gguf.get_array_info(view, "${info.arch}.attention.head_count_kv").is_some() && info.note.is_empty() {
+                    info.note = "per-layer KV heads (hybrid arch) — KV size unknown in v0.1"
+                }
+            }
+        }
+    }
+    info
+}
+
+/// GGUF writers store small integers at varying widths (u32 is the
+/// common one); `gguf.get_u64` alone will not widen them, so try the
+/// ladder widest-first, unsigned then signed, and reject negatives.
+fn get_any_u64(buf: [u8], key: str) -> Option<u64> {
+    match gguf.get_u64(buf, key) {
+        .Some(v) => return .Some(v),
+        .None => {}
+    }
+    match gguf.get_u32(buf, key) {
+        .Some(v) => return .Some(v.to_u64()),
+        .None => {}
+    }
+    match gguf.get_u16(buf, key) {
+        .Some(v) => return .Some(v.to_u64()),
+        .None => {}
+    }
+    match gguf.get_u8(buf, key) {
+        .Some(v) => return .Some(v.to_u64()),
+        .None => {}
+    }
+    match gguf.get_i64(buf, key) {
+        .Some(v) => {
+            if v >= 0 {
+                return .Some(v.to_u64())
+            }
+        }
+        .None => {}
+    }
+    match gguf.get_i32(buf, key) {
+        .Some(v) => {
+            if v >= 0 {
+                return .Some(v.to_u64())
+            }
+        }
+        .None => {}
+    }
+    match gguf.get_i16(buf, key) {
+        .Some(v) => {
+            if v >= 0 {
+                return .Some(v.to_u64())
+            }
+        }
+        .None => {}
+    }
+    match gguf.get_i8(buf, key) {
+        .Some(v) => {
+            if v >= 0 {
+                return .Some(v.to_u64())
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+fn file_stem(path: str) -> str {
+    let parts = path.split("/")
+    let name_opt: Option<str> = try parts.pop()
+    let .Some(name) = name_opt else { return path.clone() }
+    let base = name.clone()
+    let stems = base.split(".gguf")
+    let stem_opt: Option<str> = try stems.pop()
+    match stem_opt {
+        .Some(stem) => stem.clone(),
+        .None => base,
+    }
+}
+
+// --- Catalog filtering (pure) ---
+
+/// ASCII-lowercase copy of `s`; non-ASCII bytes pass through and
+/// invalid UTF-8 (impossible from a `str`) yields the original.
+pub fn ascii_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let lowered = Vec.new<u8>()
+    for b in bytes {
+        if b >= 65u8 && b <= 90u8 {
+            lowered.push(b + 32u8)
+        } else {
+            lowered.push(b)
+        }
+    }
+    match try std.text.from_utf8(lowered) {
+        .Ok(t) => t,
+        .Err(_) => s.clone(),
+    }
+}
+
+/// Case-insensitive substring test over name, arch, and path.
+/// Empty needle matches everything.
+pub fn matches_filter(info: ModelInfo, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    let n = ascii_lower(needle)
+    ascii_lower(info.name).contains(n)
+        || ascii_lower(info.arch).contains(n)
+        || ascii_lower(info.path).contains(n)
+}
+
+/// Catalog indices (into `catalog`) passing `needle`, in catalog order.
+pub fn filtered_indices(catalog: Vec<ModelInfo>, needle: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i: u64 = 0
+    for info in catalog {
+        if matches_filter(info, needle) {
+            out.push(i)
+        }
+        i += 1
+    }
+    out
+}

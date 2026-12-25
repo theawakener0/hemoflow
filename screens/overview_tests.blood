@@ -1,0 +1,71 @@
+namespace hemoflow.screens
+
+fn sample_catalog() -> Vec<hemoflow.engine.gguf.ModelInfo> {
+    let cat = Vec.new<hemoflow.engine.gguf.ModelInfo>()
+    cat.push(hemoflow.engine.gguf.ModelInfo { name: "Alpha-7B", arch: "qwen2", path: "/m/alpha.gguf", file_size: 5_600_000_000, file_type: .Some(18), tensor_count: 291 })
+    cat.push(hemoflow.engine.gguf.ModelInfo { name: "Beta-1B", arch: "llama", path: "/m/beta.gguf", file_size: 700_000_000, file_type: .Some(18), tensor_count: 148 })
+    cat.push(hemoflow.engine.gguf.ModelInfo { name: "Gamma-Embedding", arch: "bert", path: "/m/gamma.gguf", file_size: 25_000_000 })
+    cat
+}
+
+fn sample_state() -> hemoflow.app.State {
+    hemoflow.app.State {
+        model: sample_catalog()[0].clone(),
+        hw: hemoflow.engine.hardware.HardwareInfo {
+            cpu_name: "Test CPU",
+            logical_threads: 8,
+            physical_cores: 4,
+            total_ram: 16_000_000_000,
+            avail_ram: 8_000_000_000,
+        },
+        catalog: sample_catalog(),
+        selected: 0,
+        filter: "",
+        filtering: false,
+        ctx_index: 3,
+        screen: 0,
+        show_help: false,
+        searched: "/m",
+    }
+}
+
+test "window start keeps selection visible" {
+    assert window_start(0, 3, PAGE) == 0
+    assert window_start(0, 20, PAGE) == 0
+    assert window_start(9, 20, PAGE) == 0
+    assert window_start(10, 20, PAGE) == 1
+    assert window_start(19, 20, PAGE) == 10
+    assert window_start(15, 100, PAGE) == 6
+}
+
+test "overview renders header model and uncalibrated prediction" {
+    let state = sample_state()
+    let app = tui.TestApp.new<hemoflow.app.Msg>(110, 44)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("HEMOFLOW")
+    assert app.contains("Alpha-7B")
+    assert app.contains("UNCALIBRATED")
+    assert app.contains("4096 tokens")
+}
+
+test "explorer lists models and marks selection" {
+    let state = sample_state()
+    state.screen = 1
+    let app = tui.TestApp.new<hemoflow.app.Msg>(120, 40)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("MODELS")
+    assert app.contains("Alpha-7B")
+    assert app.contains("Beta-1B")
+    assert app.contains("Gamma-Embedding")
+    assert app.contains("▶")
+    assert app.contains("SELECTED MODEL")
+}
+
+test "explorer shows no-match state under filter" {
+    let state = sample_state()
+    state.screen = 1
+    state.filter = "zzzz"
+    let app = tui.TestApp.new<hemoflow.app.Msg>(120, 40)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("No models match")
+}

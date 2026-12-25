@@ -1,0 +1,152 @@
+namespace hemoflow.engine.memory
+
+// Pure memory mathematics: no I/O, no TUI. Everything here is
+// unit-testable without a terminal or filesystem.
+
+// Component-level memory estimate. `kv_cache` and `total` are
+// `.None` when the model metadata needed for a trustworthy KV-cache
+// figure is missing — callers must say UNKNOWN rather than guess.
+@derive(Copy)
+pub struct Estimate {
+    pub weights: u64 = 0
+    pub kv_cache: Option<u64> = .None
+    pub overhead: u64 = 0
+    pub total: Option<u64> = .None
+    pub fits: bool = false
+}
+
+/// Assumed runtime overhead beyond weights + KV cache (allocator
+/// arenas, compute buffers, vocab/score buffers). Explicitly a
+/// guess, declared here so the UI can label it as an assumption.
+pub const OVERHEAD_BYTES: u64 = 512 * 1024 * 1024
+
+pub fn estimate(info: hemoflow.engine.gguf.ModelInfo, ctx_tokens: u64, avail_ram: u64) -> Estimate {
+    let unknown = Estimate { weights: info.file_size, overhead: OVERHEAD_BYTES }
+    let .Some(layers) = info.layer_count else { return unknown }
+    let .Some(kv_heads) = info.kv_head_count else { return unknown }
+    let .Some(head_dim) = head_dim_of(info) else { return unknown }
+    let .Some(kv_b) = kv_bytes(layers, kv_heads, head_dim, ctx_tokens) else { return unknown }
+    let .Some(with_weights) = checked_add(info.file_size, kv_b) else { return unknown }
+    let .Some(total) = checked_add(with_weights, OVERHEAD_BYTES) else { return unknown }
+    Estimate {
+        weights: info.file_size,
+        kv_cache: .Some(kv_b),
+        overhead: OVERHEAD_BYTES,
+        total: .Some(total),
+        fits: total <= avail_ram,
+    }
+}
+
+/// Attention head dimension: embedding_dim / head_count when it
+/// divides evenly (true for Llama-style architectures), else unknown.
+pub fn head_dim_of(info: hemoflow.engine.gguf.ModelInfo) -> Option<u64> {
+    let .Some(emb) = info.embedding_dim else { return .None }
+    let .Some(heads) = info.head_count else { return .None }
+    if heads == 0 || emb == 0 {
+        return .None
+    }
+    if emb % heads != 0 {
+        return .None
+    }
+    .Some(emb / heads)
+}
+
+/// KV-cache bytes at f16 (2 bytes/element):
+///   2 (K and V) * layers * kv_heads * head_dim * ctx * 2
+/// Grouped-query attention is handled because kv_heads (not
+/// head_count) is the multiplier. `.None` on overflow so callers
+/// degrade to UNKNOWN instead of trapping.
+pub fn kv_bytes(layers: u64, kv_heads: u64, head_dim: u64, ctx_tokens: u64) -> Option<u64> {
+    if layers == 0 || kv_heads == 0 || head_dim == 0 || ctx_tokens == 0 {
+        return .None
+    }
+    let .Some(a) = checked_mul(layers, kv_heads) else { return .None }
+    let .Some(b) = checked_mul(a, head_dim) else { return .None }
+    let .Some(c) = checked_mul(b, ctx_tokens) else { return .None }
+    let .Some(d) = checked_mul(c, 2) else { return .None }
+    checked_mul(d, 2)
+}
+
+pub fn checked_mul(a: u64, b: u64) -> Option<u64> {
+    if a != 0 && b > std.u64.MAX / a {
+        return .None
+    }
+    .Some(a * b)
+}
+
+pub fn checked_add(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+// Context-length ladder offered by the slider (powers of two).
+pub const CTX_MIN_INDEX: u64 = 0
+pub const CTX_MAX_INDEX: u64 = 6
+
+pub fn ctx_at(index: u64) -> u64 {
+    match index {
+        0 => 512,
+        1 => 1024,
+        2 => 2048,
+        3 => 4096,
+        4 => 8192,
+        5 => 16384,
+        _ => 32768,
+    }
+}
+
+pub fn ctx_step_up(index: u64) -> u64 {
+    if index >= CTX_MAX_INDEX {
+        CTX_MAX_INDEX
+    } else {
+        index + 1
+    }
+}
+
+pub fn ctx_step_down(index: u64) -> u64 {
+    if index <= CTX_MIN_INDEX {
+        CTX_MIN_INDEX
+    } else {
+        index - 1
+    }
+}
+
+// --- Formatting (integer tenths, no floats) ---
+
+fn tenths(n: u64, unit: u64) -> (u64, u64) {
+    // (whole, tenth) rounded to one decimal; unit is 10x the
+    // displayed unit so the remainder stays far from overflow.
+    let whole = n / unit
+    let rem = n % unit
+    let tenth = (rem + unit / 20) / (unit / 10)
+    if tenth >= 10 {
+        (whole + 1, 0)
+    } else {
+        (whole, tenth)
+    }
+}
+
+/// "5.6 GB" style size over decimal GB (1e9), one decimal place.
+pub fn fmt_gb(bytes: u64) -> str {
+    let (whole, tenth) = tenths(bytes, 1_000_000_000)
+    "${whole}.${tenth} GB"
+}
+
+/// "7.6B" / "300.0M" / "12.0K" style parameter counts.
+pub fn fmt_count(n: u64) -> str {
+    if n >= 1_000_000_000 {
+        let (whole, tenth) = tenths(n, 1_000_000_000)
+        "${whole}.${tenth}B"
+    } else if n >= 1_000_000 {
+        let (whole, tenth) = tenths(n, 1_000_000)
+        "${whole}.${tenth}M"
+    } else if n >= 1000 {
+        let (whole, tenth) = tenths(n, 1000)
+        "${whole}.${tenth}K"
+    } else {
+        "${n}"
+    }
+}

@@ -1,0 +1,89 @@
+namespace hemoflow.engine.gguf
+
+test "garbage bytes are not a valid gguf" {
+    let junk = std.bytes.of_str("NOPE not a gguf file at all......")
+    let gi = gguf.inspect(junk.view_of(), 0)
+    assert gi.status != gguf.Status.Ok
+    let empty = gguf.inspect(std.bytes.Bytes.new().view_of(), 0)
+    assert empty.status != gguf.Status.Ok
+}
+
+test "probing a missing file reports a note not a trap" {
+    provide { std.sys.Host, std.os.Libc } {
+        let info = probe_model("/nonexistent/definitely-not-here.gguf")
+        assert info.file_size == 0
+        assert !info.note.is_empty()
+        assert list_models("/nonexistent/definitely-not-here-dir").is_empty()
+    }
+}
+
+test "live probe reads the dev fixture gguf header only" {
+    provide { std.sys.Host, std.os.Libc } {
+        let path = "/home/theawakener/Projects/OpenEye_00/models/LFM2.5-1.2B-Instruct-Q4_K_M.gguf"
+        if std.sys.Fs.exists(path)? {
+            let info = probe_model(path)
+            assert info.file_size > 100_000_000
+            assert info.version == 3
+            assert info.tensor_count > 0
+            assert !info.arch.is_empty()
+            assert info.layer_count == .Some(16)
+            assert info.embedding_dim == .Some(2048)
+            assert info.head_count == .Some(32)
+            // lfm2 stores KV heads per layer (array), so the scalar
+            // KV estimate must stay unknown rather than guess.
+            assert info.kv_head_count.is_none()
+        }
+    }
+}
+
+fn sample_catalog() -> Vec<ModelInfo> {
+    let cat = Vec.new<ModelInfo>()
+    cat.push(ModelInfo { name: "Alpha-7B", arch: "qwen2", path: "/m/alpha.gguf" })
+    cat.push(ModelInfo { name: "Beta-1B", arch: "llama", path: "/m/beta.gguf" })
+    cat.push(ModelInfo { name: "Gamma-Embedding", arch: "bert", path: "/m/gamma.gguf" })
+    cat
+}
+
+test "ascii lower maps only A-Z" {
+    assert ascii_lower("AbC-Z_09") == "abc-z_09"
+    assert ascii_lower("") == ""
+    assert ascii_lower("already lower") == "already lower"
+}
+
+fn indices_eq(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn idxs() -> Vec<u64> {
+    let v = Vec.new<u64>()
+    v.push(0)
+    v.push(1)
+    v.push(2)
+    v
+}
+
+test "filter matches name arch and path case-insensitively" {
+    let cat = sample_catalog()
+    assert indices_eq(filtered_indices(cat, ""), idxs())
+    assert filtered_indices(cat, "ALP") == Vec.filled(1, 0u64)
+    assert filtered_indices(cat, "llama") == Vec.filled(1, 1u64)
+    assert filtered_indices(cat, "gamma.gguf") == Vec.filled(1, 2u64)
+    assert filtered_indices(cat, "nope").is_empty()
+}
+
+test "copy model deep copies strings" {
+    let src = ModelInfo { name: "Alpha-7B", arch: "qwen2", path: "/m/a.gguf", file_size: 42 }
+    let cp = copy_model(src)
+    assert cp.name == "Alpha-7B"
+    assert cp.file_size == 42
+}

@@ -1,0 +1,91 @@
+namespace hemoflow.screens
+
+// Screen 2 — model explorer (v0.2): keyboard-driven browser over
+// the probed catalog. `j`/`k` and arrows move, `/` filters by
+// name/arch/path, Enter opens the selection in the Overview.
+// The catalog is probed once at startup (headers only), so moving
+// through the list never re-reads files.
+
+pub const PAGE: u64 = 10
+
+/// First visible row for a window of `page` rows containing `sel`.
+pub fn window_start(sel: u64, len: u64, page: u64) -> u64 {
+    if len <= page || sel < page {
+        return 0
+    }
+    let start = sel - page + 1
+    if start + page > len {
+        len - page
+    } else {
+        start
+    }
+}
+
+pub fn draw_models(s: hemoflow.app.State, mut v: tui.View<hemoflow.app.Msg>) {
+    let vis = hemoflow.app.visible_indices(s)
+    let sel = hemoflow.app.sel_clamped(s, vis.len())
+    let panel_box = tui.Box { width: .Fill, border: .Rounded, border_color: hemoflow.tui.crimson(), padding: .x(1) }
+    v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+        tui.kit.panel(mut v, "model-list", "MODELS", panel_box) { mut v =>
+            v.text_untrusted("${vis.len()} of ${s.catalog.len()} models · ${s.searched}", .{ dim: true, foreground: hemoflow.tui.quiet() })
+            if s.filtering {
+                v.text_untrusted("filter: ${s.filter}▌", .{ foreground: hemoflow.tui.warn_amber() })
+            } else if !s.filter.is_empty() {
+                v.text_untrusted("filter: ${s.filter}  (Esc clears)", .{ dim: true, foreground: hemoflow.tui.quiet() })
+            }
+            if vis.is_empty() {
+                if s.catalog.is_empty() {
+                    v.text_untrusted("No .gguf files found in ${s.searched}.", .{ foreground: hemoflow.tui.bad_red() })
+                } else {
+                    v.text("No models match the filter.", .{ foreground: hemoflow.tui.warn_amber() })
+                }
+            } else {
+                let start = window_start(sel, vis.len(), PAGE)
+                let end = std.num.min<u64>(start + PAGE, vis.len())
+                let pos = start
+                while pos < end {
+                    let idx = vis[pos]
+                    match s.catalog.get_view(idx) {
+                        .Some(info) => draw_row(info, pos == sel, mut v),
+                        .None => {}
+                    }
+                    pos += 1
+                    ()
+                }
+            }
+            if start_of(s, vis.len()) > 0 {
+                v.text("▲ more above", .{ dim: true, foreground: hemoflow.tui.quiet() })
+            }
+        }
+        tui.kit.panel(mut v, "model-detail", "SELECTED MODEL", panel_box) { mut v =>
+            if vis.is_empty() {
+                v.text("Nothing selected.", .{ dim: true, foreground: hemoflow.tui.quiet() })
+            } else {
+                match s.catalog.get_view(vis[sel]) {
+                    .Some(info) => hemoflow.tui.model_detail(info, mut v),
+                    .None => v.text("Nothing selected.", .{ dim: true, foreground: hemoflow.tui.quiet() }),
+                }
+            }
+        }
+    }
+}
+
+fn start_of(s: hemoflow.app.State, len: u64) -> u64 {
+    window_start(hemoflow.app.sel_clamped(s, len), len, PAGE)
+}
+
+fn draw_row(info: view hemoflow.engine.gguf.ModelInfo, active: bool, mut v: tui.View<hemoflow.app.Msg>) {
+    let marker = if active { "▶" } else { " " }
+    let name_color = if active { hemoflow.tui.crimson() } else { hemoflow.tui.ink() }
+    let ft = match info.file_type {
+        .Some(n) => "${n}",
+        .None => "?",
+    }
+    v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+        v.text(marker, .{ foreground: name_color, bold: active })
+        v.text_untrusted(info.name, .{ width: .fixed(34), foreground: name_color, bold: active })
+        v.text_untrusted(hemoflow.tui.or_unknown(info.arch), .{ width: .fixed(12), foreground: hemoflow.tui.quiet() })
+        v.text(hemoflow.engine.memory.fmt_gb(info.file_size), .{ foreground: hemoflow.tui.ink() })
+        v.text(ft, .{ foreground: hemoflow.tui.quiet() })
+    }
+}

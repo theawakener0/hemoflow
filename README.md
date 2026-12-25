@@ -11,13 +11,17 @@ every number in the UI is tagged `MEASURED`, `ESTIMATE`, or
 `UNCALIBRATED`, and uncalibrated values render as `— UNCALIBRATED`, never as
 invented tok/s.
 
-## Status: v0.1 — TUI foundation with live probes
+## Status: v0.2 — model explorer on a live-probe foundation
 
 Implemented and working:
 
 - Full-screen interactive TUI (`pkg/tui`): crimson-on-terminal theme,
   tab bar, bordered panels, progress bar, context slider, help modal,
   persistent key-hint footer, resize-aware, terminal restored on exit.
+- **Model explorer** (`2`): the startup scan probes up to 64 headers into a
+  catalog; browse with arrows or `j`/`k`, filter case-insensitively by
+  name/arch/path with `/`, and `Enter` opens the selection in the Overview.
+  A detail pane shows the selected model's full metadata.
 - **Live GGUF header probe** (`pkg/gguf`): reads only as much of the file
   front as the header needs (64 KiB doubling to a 32 MiB cap) — weights are
   never loaded. Extracts arch, name, version, tensor count, file type, and
@@ -32,9 +36,9 @@ Implemented and working:
   *available* RAM with a fits/exceeds/unknown verdict.
 - Interactive context ladder (512 → 32K) updating the estimate immediately.
 
-Not yet: model explorer screen (v0.2), bandwidth benchmarks + profile
-persistence (v0.4), calibrated tok/s prediction (v0.5), `llama-bench`
-integration (v0.6). Tabs 02–05 are explicit stubs saying so — no dead buttons.
+Not yet: bandwidth benchmarks + profile persistence (v0.4), calibrated
+tok/s prediction (v0.5), `llama-bench` integration (v0.6), comparison
+screen (v0.5+). Tabs 03–05 are explicit stubs saying so — no dead buttons.
 
 ## Build & run
 
@@ -44,26 +48,33 @@ Clang 16+. If `blood` isn't on your `PATH`, it usually lives in
 
 ```sh
 blood check          # typecheck + ownership
-blood test           # 16 tests (state, keys, KV math, live-fixture probe)
+blood test           # 26 tests (state, keys, explorer, KV math, live-fixture probe)
 blood lint           # style/dead-code lints
 blood build hemoflow.main -o ./hemoflow
 ./hemoflow [--models=DIR] [DIR]
 ```
 
 With no directory given, Hemoflow scans `./models`, then
-`$HOME/Projects/OpenEye_00/models`, then `.`, and probes the first `.gguf`
-file found (sorted). Pass `--models=DIR` to be explicit. No GGUF found is a
+`$HOME/Projects/OpenEye_00/models`, then `.`, and probes the `.gguf` files
+found there (sorted, first 64) into the explorer catalog; the first becomes
+the active model. Pass `--models=DIR` to be explicit. No GGUF found is a
 first-class state: the MODEL panel says so and the rest of the UI still works.
 
 ## Keys
 
 | Key | Action |
 |---|---|
-| `1`–`5` | Switch view (only Overview is functional in v0.1) |
+| `1`–`5` | Switch view (Overview + Models functional; 3–5 are stubs) |
 | `←` `→`, `[` `]`, `-` `+` | Context length 512…32K (estimate updates live) |
 | `Tab` / `Enter` | Drive the `[-]` / `[+]` buttons |
 | `?` / `Esc` | Toggle / close help |
 | `q` / `Q` / `Ctrl-C` | Quit (terminal restored) |
+| **In Models (`2`):** | |
+| `↑` `↓` or `j` `k` | Move selection |
+| `/` then type | Live-filter by name, arch, or path (case-insensitive) |
+| `Enter` (while filtering) | Keep filter, stop typing |
+| `Esc` (while filtering) | Clear filter and stop typing |
+| `Enter` | Open selected model in the Overview |
 
 ## How the estimate works (v0.1)
 
@@ -81,22 +92,33 @@ array; the UI names that case instead of guessing a scalar.
 
 ## Layout
 
-- `main.blood` — entry point, app state, drawing, key handling, tests
-- `engine.blood` — TUI-free engine: GGUF/hardware probes, pure memory math,
-  context ladder, formatting
-- `engine_tests.blood` — engine unit tests (incl. a live-header test against
-  a real GGUF fixture when present on disk)
+Blood packages are flat namespaces spread over folders; each folder here is
+one cohesive module with its tests alongside:
+
+- `main.blood` (`hemoflow`) — entry point: directory picking, catalog
+  probing, event-loop wiring
+- `app/state.blood` (`hemoflow.app`) — `State`, `Msg`, all key/message
+  transitions (explorer navigation + filter state machine included)
+- `tui/theme.blood`, `tui/widgets.blood` (`hemoflow.tui`) — palette,
+  derived theme, reusable rows/panels/track
+- `screens/overview.blood`, `screens/models.blood` (`hemoflow.screens`) —
+  root layout + Overview screen, and the model explorer screen
+- `engine/gguf.blood` — header probe, catalog scan, pure filter matching
+- `engine/hardware.blood` — `/proc` host probe (the platform seam)
+- `engine/memory.blood` — pure KV/estimate math, context ladder, formatting
 - `package.blood` — deps: `tui` (caps `[.Env]`, `allow_ffi`) + grant for
   transitive `terminal`, and `gguf`
 
 ## Limitations & roadmap
 
 - Linux only (probes read `/proc`); platform code is isolated in
-  `engine.probe_hardware` for later ports.
+  `engine/hardware.blood` for later ports.
+- Catalog probes the first 64 `.gguf` headers at startup; with huge
+  directories startup probing (header reads only) grows linearly.
 - File size stands in for weight memory (GGUF stores weights quantized in
   place, so this is close, but page-cache/mmap effects are ignored).
 - Overhead is a flat assumption, not yet calibrated per backend.
-- Roadmap: v0.2 model explorer → v0.3 estimator hardening → v0.4 hardware
-  profiling benchmarks → v0.5 analytical tok/s prediction
-  (`bandwidth / bytes-per-token`, calibrated against measurements) →
-  v0.6 `llama-bench` validation → v1.0 polish.
+- Roadmap: v0.3 estimator hardening → v0.4 hardware profiling benchmarks →
+  v0.5 analytical tok/s prediction (`bandwidth / bytes-per-token`,
+  calibrated against measurements) → v0.6 `llama-bench` validation →
+  v1.0 polish.

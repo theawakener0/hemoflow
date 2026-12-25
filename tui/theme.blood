@@ -1,0 +1,45 @@
+namespace hemoflow.tui
+
+// Palette: near-black friendly, deep crimson accent, off-white ink.
+// Green is reserved for "fits" success, amber for warnings, red for
+// errors/overflow (see the status line in the prediction panel).
+// Backgrounds stay transparent so the user's terminal theme shows
+// through where practical.
+
+pub fn crimson() -> tui.Color {
+    tui.Color.rgb(178, 34, 52)
+}
+
+pub fn ink() -> tui.Color {
+    tui.Color.rgb(233, 230, 222)
+}
+
+pub fn quiet() -> tui.Color {
+    tui.Color.rgb(150, 150, 155)
+}
+
+pub fn ok_green() -> tui.Color {
+    tui.Color.rgb(76, 201, 113)
+}
+
+pub fn warn_amber() -> tui.Color {
+    tui.Color.rgb(232, 172, 64)
+}
+
+pub fn bad_red() -> tui.Color {
+    tui.Color.rgb(228, 77, 71)
+}
+
+/// Hemoflow-flavoured theme derived from the runtime's base theme:
+/// crimson accent/border, off-white text, semantic ok/warn/danger.
+pub fn shell_theme(base: tui.Theme) -> tui.Theme {
+    let th = base.clone()
+    th.accent.foreground = crimson()
+    th.border_focus = crimson()
+    th.text.foreground = ink()
+    th.title.foreground = ink()
+    th.ok.foreground = ok_green()
+    th.warn.foreground = warn_amber()
+    th.danger.foreground = bad_red()
+    th
+}

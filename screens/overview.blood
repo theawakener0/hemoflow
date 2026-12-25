@@ -1,0 +1,216 @@
+namespace hemoflow.screens
+
+// Root layout (header, tab bar, footer, help) and the Overview
+// screen: live model/hardware panels, the memory-estimate
+// prediction panel, and the interactive context-length control.
+
+pub fn draw(s: hemoflow.app.State, mut v: tui.View<hemoflow.app.Msg>) {
+    let th = hemoflow.tui.shell_theme(v.theme())
+    v.with_theme(th) { mut v => draw_root(s, mut v) }
+}
+
+fn draw_root(s: hemoflow.app.State, mut v: tui.View<hemoflow.app.Msg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(1), gap: 1 }) { mut v =>
+        v.row(tui.Box { width: .Fill, gap: 2 }) { mut v =>
+            v.text("HEMOFLOW", .{ bold: true, foreground: hemoflow.tui.crimson() })
+            v.text("v0.2.0", .{ dim: true, foreground: hemoflow.tui.quiet() })
+            v.spacer(.Fill, .fixed(1))
+            if s.model.file_size > 0 {
+                v.text("● LIVE PROBE", .{ foreground: hemoflow.tui.ok_green() })
+            } else {
+                v.text("● NO MODEL", .{ foreground: hemoflow.tui.warn_amber() })
+            }
+        }
+        let tabs = Vec.new<tui.kit.TabItem>()
+        tabs.push(tui.kit.TabItem { label: "01 Overview" })
+        tabs.push(tui.kit.TabItem { label: "02 Models" })
+        tabs.push(tui.kit.TabItem { label: "03 Hardware" })
+        tabs.push(tui.kit.TabItem { label: "04 Bench" })
+        tabs.push(tui.kit.TabItem { label: "05 Compare" })
+        tui.kit.tabs(mut v, "tabs", tabs, s.screen)
+        v.divider(.{ foreground: hemoflow.tui.crimson() })
+        match s.screen {
+            0 => draw_overview(s, mut v),
+            1 => draw_models(s, mut v),
+            _ => draw_stub(s, mut v),
+        }
+        v.spacer(.Fill, .Fill)
+        draw_footer(s, mut v)
+        if s.show_help {
+            draw_help(mut v)
+        }
+    }
+}
+
+fn draw_footer(s: hemoflow.app.State, mut v: tui.View<hemoflow.app.Msg>) {
+    let hints = Vec.new<tui.kit.KeyHint>()
+    if s.filtering {
+        hints.push(tui.kit.KeyHint { key: "[type]", label: "Filter" })
+        hints.push(tui.kit.KeyHint { key: "[Enter]", label: "Done" })
+        hints.push(tui.kit.KeyHint { key: "[Esc]", label: "Clear" })
+        hints.push(tui.kit.KeyHint { key: "[↑↓]", label: "Move" })
+    } else if s.screen == 1 {
+        hints.push(tui.kit.KeyHint { key: "[↑↓/jk]", label: "Move" })
+        hints.push(tui.kit.KeyHint { key: "[Enter]", label: "Open" })
+        hints.push(tui.kit.KeyHint { key: "[/]", label: "Search" })
+        hints.push(tui.kit.KeyHint { key: "[?]", label: "Help" })
+        hints.push(tui.kit.KeyHint { key: "[Q]", label: "Quit" })
+    } else {
+        hints.push(tui.kit.KeyHint { key: "[1-5]", label: "Views" })
+        hints.push(tui.kit.KeyHint { key: "[←→]", label: "Context" })
+        hints.push(tui.kit.KeyHint { key: "[?]", label: "Help" })
+        hints.push(tui.kit.KeyHint { key: "[Q]", label: "Quit" })
+    }
+    tui.kit.key_hints(mut v, "hints", hints)
+}
+
+fn draw_overview(s: hemoflow.app.State, mut v: tui.View<hemoflow.app.Msg>) {
+    let panel_box = tui.Box { width: .Fill, border: .Rounded, border_color: hemoflow.tui.crimson(), padding: .x(1) }
+    v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+        tui.kit.panel(mut v, "model", "MODEL", panel_box) { mut v =>
+            hemoflow.tui.model_detail(s.model, mut v)
+        }
+        tui.kit.panel(mut v, "hardware", "HARDWARE", panel_box) { mut v =>
+            hemoflow.tui.kv(mut v, "CPU", hemoflow.tui.or_unknown(s.hw.cpu_name))
+            let threads = if s.hw.logical_threads > 0 {
+                "${s.hw.logical_threads} logical"
+            } else {
+                "unknown"
+            }
+            hemoflow.tui.kv(mut v, "Threads", threads)
+            hemoflow.tui.kv(mut v, "Cores", hemoflow.tui.opt_str(core_opt(s.hw.physical_cores)))
+            hemoflow.tui.kv(mut v, "RAM total", hemoflow.engine.memory.fmt_gb(s.hw.total_ram))
+            hemoflow.tui.kv(mut v, "RAM available", hemoflow.engine.memory.fmt_gb(s.hw.avail_ram))
+            v.text("source: /proc (measured)", .{ dim: true, foreground: hemoflow.tui.quiet() })
+        }
+    }
+    draw_prediction(s, mut v)
+    draw_context(s, mut v)
+}
+
+fn core_opt(cores: u64) -> Option<u64> {
+    if cores == 0 {
+        .None
+    } else {
+        .Some(cores)
+    }
+}
+
+fn draw_prediction(s: hemoflow.app.State, mut v: tui.View<hemoflow.app.Msg>) {
+    let ctx = hemoflow.engine.memory.ctx_at(s.ctx_index)
+    let est = hemoflow.engine.memory.estimate(s.model, ctx, s.hw.avail_ram)
+    let panel_box = tui.Box { width: .Fill, border: .Rounded, border_color: hemoflow.tui.crimson(), padding: .x(1) }
+    tui.kit.panel(mut v, "prediction", "INFERENCE PREDICTION · ESTIMATE · UNCALIBRATED", panel_box) { mut v =>
+        hemoflow.tui.kv(mut v, "Generation speed", "— UNCALIBRATED (prediction engine lands in v0.5)")
+        hemoflow.tui.kv(mut v, "Prompt processing", "— UNCALIBRATED (prediction engine lands in v0.5)")
+        hemoflow.tui.kv(mut v, "Weights", hemoflow.engine.memory.fmt_gb(est.weights))
+        let kv_text = match est.kv_cache {
+            .Some(kb) => hemoflow.engine.memory.fmt_gb(kb),
+            .None => "UNKNOWN (missing KV metadata)",
+        }
+        hemoflow.tui.kv(mut v, "KV cache @${ctx}", kv_text)
+        hemoflow.tui.kv(mut v, "Overhead (assumed)", hemoflow.engine.memory.fmt_gb(est.overhead))
+        let total_text = match est.total {
+            .Some(t) => hemoflow.engine.memory.fmt_gb(t),
+            .None => "UNKNOWN",
+        }
+        hemoflow.tui.kv(mut v, "Estimated total", total_text)
+        // RAM pressure bar against *available* memory.
+        let (permille, pct): (u16, u64) = match est.total {
+            .Some(t) => {
+                if s.hw.avail_ram == 0 {
+                    (0u16, 0u64)
+                } else {
+                    let p = match hemoflow.engine.memory.checked_mul(t, 1000) {
+                        .Some(x) => x / s.hw.avail_ram,
+                        .None => 1000,
+                    }
+                    let pc = match hemoflow.engine.memory.checked_mul(t, 100) {
+                        .Some(x) => x / s.hw.avail_ram,
+                        .None => 100000,
+                    }
+                    let clamped = if p > 1000 { 1000 } else { p }
+                    (clamped.to_u16(), pc)
+                }
+            }
+            .None => (0u16, 0u64),
+        }
+        v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+            v.text("RAM", .{ width: .fixed(19), dim: true, foreground: hemoflow.tui.quiet() })
+            let bar_color = match est.total {
+                .Some(_) => {
+                    if est.fits {
+                        hemoflow.tui.ok_green()
+                    } else {
+                        hemoflow.tui.bad_red()
+                    }
+                }
+                .None => hemoflow.tui.quiet(),
+            }
+            v.progress(.{ permille, foreground: bar_color, width: .Fill })
+            v.text("${pct}% of available", .{ foreground: hemoflow.tui.ink() })
+        }
+        match est.total {
+            .Some(_) => {
+                if est.fits {
+                    v.text("● Model fits in available memory (estimate)", .{ foreground: hemoflow.tui.ok_green() })
+                } else {
+                    v.text("● Exceeds available memory at this context (estimate)", .{ foreground: hemoflow.tui.bad_red() })
+                }
+            }
+            .None => {
+                v.text("● Compatibility unknown — KV metadata missing", .{ foreground: hemoflow.tui.warn_amber() })
+            }
+        }
+    }
+}
+
+fn draw_context(s: hemoflow.app.State, mut v: tui.View<hemoflow.app.Msg>) {
+    let ctx = hemoflow.engine.memory.ctx_at(s.ctx_index)
+    let panel_box = tui.Box { width: .Fill, border: .Rounded, border_color: hemoflow.tui.crimson(), padding: .x(1) }
+    tui.kit.panel(mut v, "context", "CONTEXT LENGTH", panel_box) { mut v =>
+        v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+            v.text("512", .{ dim: true, foreground: hemoflow.tui.quiet() })
+            v.text(hemoflow.tui.ctx_track(s.ctx_index), .{ foreground: hemoflow.tui.crimson() })
+            v.text("32K", .{ dim: true, foreground: hemoflow.tui.quiet() })
+            v.spacer(.Fill, .fixed(1))
+            v.text("${ctx} tokens", .{ bold: true, foreground: hemoflow.tui.ink() })
+        }
+        v.row(tui.Box { width: .Fill, gap: 2 }) { mut v =>
+            v.button("ctx-", "[-] smaller", .CtxSmaller)
+            v.button("ctx+", "[+] larger", .CtxBigger)
+            v.text("←/→ or [ ] adjust — estimate updates live", .{ dim: true, foreground: hemoflow.tui.quiet() })
+        }
+    }
+}
+
+fn draw_stub(s: hemoflow.app.State, mut v: tui.View<hemoflow.app.Msg>) {
+    let name = hemoflow.app.screen_name(s.screen)
+    let when = match s.screen {
+        2 => "v0.4 (hardware profiling)",
+        3 => "v0.6 (llama-bench)",
+        _ => "v0.5+ (comparison)",
+    }
+    let panel_box = tui.Box { width: .Fill, border: .Rounded, border_color: hemoflow.tui.crimson(), padding: .all(1) }
+    tui.kit.panel(mut v, "stub", name, panel_box) { mut v =>
+        v.text("${name} arrives in ${when}.", .{ foreground: hemoflow.tui.ink() })
+        v.text("Press 1 to return to the Overview.", .{ dim: true, foreground: hemoflow.tui.quiet() })
+    }
+}
+
+fn draw_help(mut v: tui.View<hemoflow.app.Msg>) {
+    tui.kit.modal(mut v, "help", "KEYBOARD", tui.Overlay { width: .fixed(62) }) { mut v =>
+        v.text("q or Q          quit (terminal is restored)", .{ foreground: hemoflow.tui.ink() })
+        v.text("Ctrl-C          quit", .{ foreground: hemoflow.tui.ink() })
+        v.text("1-5             switch view", .{ foreground: hemoflow.tui.ink() })
+        v.text("← →  [ ]  - +   context length (updates estimate)", .{ foreground: hemoflow.tui.ink() })
+        v.text("Tab, Enter      drive the [-] [+] buttons", .{ foreground: hemoflow.tui.ink() })
+        v.text("In Models: ↑↓ / j k move, Enter opens, / searches", .{ foreground: hemoflow.tui.ink() })
+        v.text("While searching: type filters, Enter done, Esc clears", .{ foreground: hemoflow.tui.ink() })
+        v.text("? / Esc         toggle this help", .{ foreground: hemoflow.tui.ink() })
+        v.text_untrusted(
+            "Tags: MEASURED = read from file or /proc · ESTIMATE = formula · UNCALIBRATED = not yet predicted",
+            .{ dim: true, foreground: hemoflow.tui.quiet() },
+        )
+    }
+}

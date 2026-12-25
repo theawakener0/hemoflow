@@ -1,0 +1,121 @@
+namespace hemoflow.app
+
+fn key(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS }
+}
+
+fn sample_catalog() -> Vec<hemoflow.engine.gguf.ModelInfo> {
+    let cat = Vec.new<hemoflow.engine.gguf.ModelInfo>()
+    cat.push(hemoflow.engine.gguf.ModelInfo { name: "Alpha-7B", arch: "qwen2", path: "/m/alpha.gguf", file_size: 5_600_000_000 })
+    cat.push(hemoflow.engine.gguf.ModelInfo { name: "Beta-1B", arch: "llama", path: "/m/beta.gguf", file_size: 700_000_000 })
+    cat.push(hemoflow.engine.gguf.ModelInfo { name: "Gamma-Embedding", arch: "bert", path: "/m/gamma.gguf", file_size: 25_000_000 })
+    cat
+}
+
+fn sample_state() -> State {
+    State {
+        model: hemoflow.engine.gguf.ModelInfo { name: "Alpha-7B", file_size: 5_600_000_000 },
+        hw: hemoflow.engine.hardware.HardwareInfo {
+            cpu_name: "Test CPU",
+            logical_threads: 8,
+            physical_cores: 4,
+            total_ram: 16_000_000_000,
+            avail_ram: 8_000_000_000,
+        },
+        catalog: sample_catalog(),
+        selected: 0,
+        filter: "",
+        filtering: false,
+        ctx_index: 3,
+        screen: 0,
+        show_help: false,
+        searched: "/m",
+    }
+}
+
+test "right arrow grows context and left arrow shrinks it" {
+    let state = sample_state()
+    assert on_key(mut state, key(terminal.KEY_RIGHT)) == .Redraw
+    assert state.ctx_index == 4
+    assert on_key(mut state, key(terminal.KEY_LEFT)) == .Redraw
+    assert state.ctx_index == 3
+}
+
+test "digits switch screens and question mark toggles help" {
+    let state = sample_state()
+    assert on_key(mut state, key('4')) == .Redraw
+    assert state.screen == 3
+    assert on_key(mut state, key('?')) == .Redraw
+    assert state.show_help
+    assert on_key(mut state, key(terminal.KEY_ESCAPE)) == .Redraw
+    assert !state.show_help
+}
+
+test "q quits but types while filtering" {
+    let state = sample_state()
+    assert on_key(mut state, key('q')) == .Quit
+    state.screen = 1
+    assert on_key(mut state, key('/')) == .Redraw
+    assert state.filtering
+    assert on_key(mut state, key('q')) == .Redraw
+    assert state.filter == "q"
+    assert state.screen == 1
+}
+
+test "j and k move selection with clamping" {
+    let state = sample_state()
+    state.screen = 1
+    assert on_key(mut state, key('j')) == .Redraw
+    assert state.selected == 1
+    assert on_key(mut state, key('j')) == .Redraw
+    assert state.selected == 2
+    assert on_key(mut state, key('j')) == .Redraw
+    assert state.selected == 2
+    assert on_key(mut state, key('k')) == .Redraw
+    assert state.selected == 1
+    assert on_key(mut state, key(terminal.KEY_DOWN)) == .Redraw
+    assert state.selected == 2
+    assert on_key(mut state, key(terminal.KEY_UP)) == .Redraw
+    assert state.selected == 1
+}
+
+test "filter typing backspace enter and esc" {
+    let state = sample_state()
+    state.screen = 1
+    assert on_key(mut state, key('/')) == .Redraw
+    assert on_key(mut state, key('b')) == .Redraw
+    assert on_key(mut state, key('e')) == .Redraw
+    assert state.filter == "be"
+    assert on_key(mut state, key(terminal.KEY_BACKSPACE)) == .Redraw
+    assert state.filter == "b"
+    assert on_key(mut state, key('e')) == .Redraw
+    assert on_key(mut state, key('t')) == .Redraw
+    assert state.filter == "bet"
+    assert visible_indices(state).len() == 1
+    // Enter finishes filtering without leaving the explorer.
+    assert on_key(mut state, key(terminal.KEY_ENTER)) == .Redraw
+    assert !state.filtering
+    assert state.screen == 1
+    // Esc with filtering off clears the filter.
+    assert on_key(mut state, key(terminal.KEY_ESCAPE)) == .Redraw
+    assert state.filter.is_empty()
+}
+
+test "enter opens selected model in overview" {
+    let state = sample_state()
+    state.screen = 1
+    assert on_key(mut state, key('j')) == .Redraw
+    assert on_key(mut state, key(terminal.KEY_ENTER)) == .Redraw
+    assert state.model.name == "Beta-1B"
+    assert state.model.file_size == 700_000_000
+    assert state.screen == 0
+}
+
+test "enter with no visible models does nothing" {
+    let state = sample_state()
+    state.screen = 1
+    state.filter = "zzzz"
+    assert on_key(mut state, key(terminal.KEY_ENTER)) == .None
+    assert state.model.name == "Alpha-7B"
+    assert state.screen == 1
+}
